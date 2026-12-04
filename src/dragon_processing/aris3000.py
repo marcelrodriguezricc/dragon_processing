@@ -4,32 +4,30 @@ import numpy as np
 import xarray as xr
 from .adcp import define_rotation_nortek_XYZ_to_ENU
 
-from .utilities import convert_matlab_datenum, decode_matlab_char, interp_datetime64
+from .utilities import (
+    convert_matlab_datenum,
+    decode_matlab_char,
+    interp_datetime64,
+    utm_epsg,
+    utm_to_lat_lon,
+)
 
+# ====== Helper Functions ======
 
-def get_beam_direction_in_nortek_instrument_coords(beam_angles,degrees=True):
-    # Returns the direction aris beams in Nortek instrument coordinates assuming aris is oriented with negative beam angles pointed in x direction and positive beam angles oriented in -x direction.
-    # note, this function assumes beam_angle is an array because aris beams are all at different angles.
+def get_beam_direction(beam_angles, heading, roll, pitch, degrees, orientation):
+    # Returns the direction of ARIS beams in Earth coordinates based on the beam angles and instrument orientation, assuming orientation is reported in Nortek ADCP format.
+    # Beams are first placed in Nortek instrument coordinates, assuming ARIS is oriented with negative beam angles pointed in x direction and positive beam angles oriented in -x direction, then rotated to Earth coordinates.
+    # Degrees is a boolean that specifies whether the angles are in degrees (True) or radians (False).
+    # Orientation is a string that specifies whether the Nortek instrument is programmed to be oriented 'up' or 'down'.
+    # Note: this function assumes beam_angle is an array because ARIS beams are all at different angles.
 
-    if degrees:
-        convert = np.pi/180
-    else:
-        convert = 1
-
-    return np.array([[np.sin(angle*convert),0,np.cos(angle*convert)] for angle in beam_angles])
-
-def get_beam_direction_from_nortek_orientation_earth_coords(beam_angles,heading,roll,pitch,degrees,orientation):
-    # Returns the direction of aris beams in Earth coordinates based on the beam angles and instrument orientation, assuming orientation is reported in nortek adcp format.
-    # degrees is a boolean that specifies whether the angles are in degrees (True) or radians (False).
-    # orientation is a string that specifies whether the nortek instrument is programmed to be oriented 'up' or 'down'.
-    # note, this function assumes beam_angle is an array because aris beams are all at different angles.
-
-    beam_directions_instrument = get_beam_direction_in_nortek_instrument_coords(beam_angles,degrees=degrees)
-    rotation_to_earth = define_rotation_nortek_XYZ_to_ENU(heading,roll,pitch,degrees=degrees,orientation=orientation)
+    convert = np.pi/180 if degrees else 1 # Factor to convert beam angles to radians
+    beam_directions_instrument = np.array([[np.sin(angle * convert), 0, np.cos(angle * convert)] for angle in beam_angles]) # Beam directions in Nortek instrument coordinates
+    rotation_to_earth = define_rotation_nortek_XYZ_to_ENU(heading, roll,pitch, degrees = degrees, orientation = orientation)
     beam_directions_earth = np.array([rotation_to_earth.apply(beamDir) for beamDir in beam_directions_instrument])
     return beam_directions_earth
 
-def convert_aris3000(mat_file_in,frequency=3):
+def convert_aris3000(mat_file_in, frequency = 3):
 
     attributes = {
         'beam_width_vertical' : 15,
@@ -51,9 +49,6 @@ def convert_aris3000(mat_file_in,frequency=3):
         header = f['header']
         n_beams = int(np.squeeze(header['numbeams']))
         n_bins = int(np.squeeze(header['sampleperchannel']))
-
-        # ds.coords['distance'] = ('bin',np.linspace(np.squeeze(header['minrange']),np.squeeze(header['maxrange']),int(np.squeeze(header['sampleperchannel']))))
-        # ds.distance.attrs['units'] = 'm'
         t0 = convert_matlab_datenum(np.squeeze(header['datenum']))
         dt = ((np.arange(np.squeeze(header['numframes']))/np.squeeze(header['framerate']))*1e9).astype('timedelta64[ns]')
         ds.coords['time'] =  t0 + dt
@@ -66,19 +61,15 @@ def convert_aris3000(mat_file_in,frequency=3):
         ds.max_range.attrs['units'] = 'm'
         ds['number_of_bins'] = ('time',np.full(dt.shape,n_bins))
 
-        # ===== Marcel - Change =====
-        # frame rate differs between recordings, so it is stored per frame rather than as a global attribute
+        # Frame rate differs between recordings, so it is stored per frame rather than as a global attribute
         ds['frame_rate'] = ('time',np.full(dt.shape,np.squeeze(header['framerate'])))
         ds.frame_rate.attrs['units'] = 'Hz'
-        # ===========================================
 
-        # ===== Marcel — Memory Saving Measure 1 =====
         # It's not necessary for the data to be float64 because all values are 0 - 255. All soundings from the .mat files will be converted to uint8 here, with a check to warn if this assumption is incorrect.
         sample = frame[:, :, :10] # Take a sample from the data
         if not np.array_equal(sample, np.round(sample)) or sample.min() < 0 or sample.max() > 255: # Check if that sample has values 0 - 255 and is safe to convert to uint8
             raise ValueError(f'{mat_file_in.name}: frame values are not 0-255 integers, uint8 is unsafe')
         data = np.squeeze(frame.astype('u1')[()]) # h5py converts to uint8 while reading, so the float64 copy is never held in memory
-        # ===========================================
 
         known_dims = {
             'time' : dt.size,
@@ -87,10 +78,6 @@ def convert_aris3000(mat_file_in,frequency=3):
         }
         dims = [next(dim for dim, n in known_dims.items() if n==s) for s in data.shape]
         ds['frame'] = (dims,data)
-        # if data.shape[1] == n_beams:
-        #     ds['frame'] = (('time','beam','bin'),data)
-        # else:
-        #     ds['frame'] = (('time','bin','beam'),data)
         ds.coords['beam_angle'] = ('beam',np.linspace(0,30,n_beams)-15)
 
         attributes.update({
@@ -104,9 +91,6 @@ def convert_aris3000(mat_file_in,frequency=3):
     ds = ds.transpose('time','bin','beam')
 
     return ds
-
-# ===== Marcel - Memory Saving Measure 2 =====
-# All files were loaded and written to the NetCDF files simultaneously. This method allows us to create the NetCDF file and write each recording individually.
 
 def read_aris_header(mat_file):
     # Reads header of an exported .mat file
@@ -125,7 +109,9 @@ def write_aris_depth(nc,ctd):
     # Frames outside the CTD record get NaN instead of an extrapolated depth
 
     times = np.asarray(nc['time'][:]).astype('datetime64[ns]') # Read frame times, stored as nanoseconds since epoch
-    depth = interp_datetime64(times,ctd.time.values,ctd.depth.values,left=np.nan,right=np.nan,fill_value='constant') # Interpolate depth at each frame time
+    # ~~~ [A5] Formatting only: spaces around arguments ~~~
+    depth = interp_datetime64(times, ctd.time.values, ctd.depth.values,left = np.nan, right = np.nan, fill_value = 'constant') # Interpolate depth at each frame time
+    # ~~~ [A5] end ~~~
     if 'depth' not in nc.variables: # Create the variable if this file doesn't have one yet
         var = nc.createVariable('depth','f8',('time',),fill_value=np.nan) # Set per-frame depth variable
         var.units = 'meters' # Set units
@@ -135,7 +121,88 @@ def write_aris_depth(nc,ctd):
     if n_missing: # Throw warning if any frames have no depth
         print(f'Warning: {n_missing} of {depth.size} frames are outside the CTD record and have no depth')
 
-def write_aris_netcdf(mat_paths,nc_file,frequency,batch=256,ctd=None):
+def interp_value_onto_frames(times, sample_times, values, max_gap, orientation = False):
+    # Interpolates values sampled at sample_times onto times, NaN outside the record or across gaps longer than max_gap seconds. Angles that wrap (e.g. 359 to 1 degrees) are interpolated circularly, through their sine and cosine, so they don't swing through 180
+
+    if orientation: # If the values are the ADCP orientation data which are wrapping angles given in degrees...
+        sin = interp_value_onto_frames(times, sample_times, np.sin(np.deg2rad(values)), max_gap) # Interpolate the sine
+        cos = interp_value_onto_frames(times, sample_times,np.cos(np.deg2rad(values)), max_gap) # Interpolate the cosine
+        return np.rad2deg(np.arctan2(sin, cos)) # Convert back to an angle, -180 to 180 degrees
+    
+    result = interp_datetime64(times, sample_times, values, left = np.nan,right = np.nan, fill_value = 'constant') # Interpolate, NaN outside the record
+    after = np.searchsorted(sample_times, times).clip(1, sample_times.size - 1) # Index of the sample after each time
+    gap = (sample_times[after] - sample_times[after - 1]) / np.timedelta64(1,'s') # Seconds between the samples each time falls between
+    result[gap > max_gap] = np.nan # Don't interpolate across gaps in the record that exceed max_gap threshold
+    return result
+
+def write_aris_orientation(nc, adcp, max_gap = 1.0):
+    # Interpolates the ADCP's heading, pitch, and roll onto the time of each frame and writes them to an open NetCDF file. Frames outside the ADCP record, or in a gap of more than max_gap seconds, get NaN
+
+    times = np.asarray(nc['time'][:]).astype('datetime64[ns]') # Read frame times, stored as nanoseconds since epoch
+    sample_times = adcp.heading_angle[adcp.heading_angle.dims[0]].values # ADCP orientation time stamps
+
+    angles = {
+        'heading': (adcp.heading_angle.values, True), # Wraps through north, so circular
+        'pitch': (adcp.pitch_angle.values, False), # Stays within +-90 degrees, so linear
+        'roll': (adcp.roll_angle.values, True), # Wraps through +-180 degrees, so circular
+    }
+
+    for name, (values, orientation) in angles.items(): # For each angle...
+        angle = interp_value_onto_frames(times, sample_times, values,max_gap, orientation = orientation) # Interpolate onto frame times
+        if name == 'heading':
+            angle = angle % 360 # Keep heading 0 - 360 degrees
+        if name not in nc.variables: # Create the variable if this file doesn't have one yet
+            var = nc.createVariable(name, 'f8', ('time',), fill_value=np.nan) # Set per-frame variable
+            var.units = 'degrees' # Set units
+            var.notes = f'ADCP {name} (Nortek convention), interpolated onto the time of each frame, NaN outside the ADCP record or across gaps over {max_gap} s. This is the orientation of the ADCP, not the ARIS; the mounting rotation between them is not applied' # Add metadata
+        nc[name][:] = angle # Write interpolated angle to frame
+    n_missing = int(np.isnan(angle).sum()) # Count frames without an orientation
+    if n_missing: # Throw warning if any frames have no orientation
+        print(f'Warning: {n_missing} of {angle.size} frames are outside the ADCP record or in a gap and have no orientation')
+
+def write_aris_position(nc_file, dragon, max_gap = 2.0):
+    # Interpolates the dragon's position at depth onto the time of each frame and appends it to an existing NetCDF file, in UTM and in latitude and longitude
+    # Frames outside the casts, or in a gap of more than max_gap seconds, get NaN
+
+    location = dragon.adcp_location.values # UTM x, y, z of the ADCP, relative to x0 and y0
+    valid = np.isfinite(location).all(axis=1) # Mark valid/invalid positions as boolean
+    if valid.sum() < 2: # Make sure interpolation has at least two samples
+        print('Warning: fewer than 2 valid dragon positions, not adding positions to ARIS file')
+        return
+    sample_times = dragon.time.values[valid].astype('datetime64[ns]') # Get time stamps of the positions
+    x0, y0, zone = dragon.attrs['x0'], dragon.attrs['y0'], dragon.attrs['utm_zone'] # Get UTM origin and zone
+    epsg = utm_epsg(zone, np.nanmean(dragon.latitude_polly.values)) # Get ESPG from UTM
+
+    with netCDF4.Dataset(nc_file,'a') as nc: # Open the existing file to append, without rewriting the frames
+        times = np.asarray(nc['time'][:]).astype('datetime64[ns]') # Read frame times, stored as nanoseconds since epoch
+        x, y, z = [interp_value_onto_frames(times, sample_times, location[valid,k], max_gap) for k in range(3)] # Interpolate onto frame times
+        missing = np.isnan(x) # Frames without a position
+        latitude, longitude = np.full(x.size,np.nan), np.full(x.size,np.nan) # Initialize arrays
+        latitude[~missing], longitude[~missing] = utm_to_lat_lon(x[~missing], y[~missing], epsg, x0=x0, y0=y0) # Convert back to latitude and longitude and store
+
+        positions = {
+            'x_dragon':  (x, 'meters', 'UTM x coordinate, relative to x0'),
+            'y_dragon': (y, 'meters', 'UTM y coordinate, relative to y0'),
+            'z_dragon': (z, 'meters', 'z coordinate (positive up, so negative below the surface), from the ADCP pressure sensor,'),
+            'latitude_dragon': (latitude, 'degrees_north', 'latitude'),
+            'longitude_dragon': (longitude, 'degrees_east', 'longitude'),
+        }
+
+        for name, (position, units, label) in positions.items(): # For each coordinate...
+            if name not in nc.variables: # Create the variable if this file doesn't have one yet
+                nc.createVariable(name,'f8',('time',),fill_value=np.nan) # Set per-frame variable
+            var = nc[name]
+            var.units = units # Set units
+            var.notes = f'{label} of the ADCP at depth (adcp_location), interpolated onto the time of each frame, NaN outside the casts or across gaps over {max_gap} s. The offset between the ADCP and the ARIS is not applied' # Add metadata
+            if name in ('x_dragon','y_dragon'): # Record the projection and origin
+                var.utm_zone, var.epsg, var.x0, var.y0 = zone, epsg, x0, y0
+            var[:] = position # Write interpolated position to frame
+
+    n_missing = int(missing.sum()) # Count frames without a position
+    if n_missing: # Throw warning if any frames have no position
+        print(f'Warning: {n_missing} of {missing.size} frames are outside the casts or in a gap and have no position')
+
+def write_aris_netcdf(mat_paths, nc_file, frequency, batch = 256, ctd = None, adcp = None):
     # Writes every recording into one NetCDF file, one recording at a time, so only one recording is ever held in memory
     # The file is created at its final size from the headers, then each recording is written into its own time slice
 
@@ -216,27 +283,31 @@ def write_aris_netcdf(mat_paths,nc_file,frequency,batch=256,ctd=None):
             print('adding CTD depth for each frame')
             write_aris_depth(nc,ctd) # Write depth for each frame
 
+        if adcp is not None: # If ADCP data was given...
+            print('adding ADCP heading, pitch, and roll for each frame')
+            write_aris_orientation(nc,adcp) # Write orientation for each frame
+
         nc.setncatts(attributes) # Write global attributes
 
     partial_file.replace(nc_file) # Rewrite file name to show that it's been completely and properly compiled
-# ===========================================
 
-def process_deployment_aris(deployment_path,aris_frequency,overwrite=False,ctd=None):
+# ==============================
+
+# ====== Primary Function ======
+
+def process_deployment_aris(deployment_path, aris_frequency,overwrite = False, ctd = None, adcp = None):
 
     aris_paths = sorted(deployment_path.rglob('*.aris'))
 
-    # ===== Marcel - Change =====
     # Skips macOS metadata files that cause error
     aris_paths = [
         path for path in aris_paths
         if path.parent.name != 'files_that_are_not_parsing' and not path.name.startswith('._')
     ]
 
-    # Checks that .aris data is available
     if not aris_paths:
         print('no .aris data found')
         return None
-    # ===========================
 
     mat_paths = [path.with_suffix('.mat') for path in aris_paths]
     file_base = [path.name.split('_')[0] for path in aris_paths]
@@ -244,24 +315,34 @@ def process_deployment_aris(deployment_path,aris_frequency,overwrite=False,ctd=N
         raise ValueError('more than 1 aris file base name found. code cannot handle this')
     file_base = file_base[0]
     nc_file = mat_paths[0].parent / f'{file_base}_aris.nc'
+
     if not overwrite and nc_file.is_file():
         print(f'Skipping matlab conversion to {nc_file.name}, already converted')
+
         if ctd is not None: # If CTD data was given...
             with netCDF4.Dataset(nc_file,'a') as nc: # Open the existing file to append, without rewriting the frames
                 if 'depth' not in nc.variables: # If depth isn't already included...
                     print(f'adding CTD depth for each frame to {nc_file.name}')
                     write_aris_depth(nc,ctd) # Write depth for each frame
+
+        if adcp is not None: # If ADCP data was given...
+            with netCDF4.Dataset(nc_file,'a') as nc: # Open the existing file to append, without rewriting the frames
+                if 'heading' not in nc.variables: # If orientation isn't already included...
+                    print(f'adding ADCP heading, pitch, and roll for each frame to {nc_file.name}')
+                    write_aris_orientation(nc,adcp) # Write orientation for each frame
+
     else:
 
-        # ===== Marcel - Change =====
         # Check for missing .mat files
         missing = [path.name for path in mat_paths if not path.is_file()]
         if missing:
             print(f'{missing} do not exist. please process with matlab first')
             return None
-        write_aris_netcdf(mat_paths,nc_file,aris_frequency,ctd=ctd)
-        # ===========================
+        write_aris_netcdf(mat_paths,nc_file,aris_frequency,ctd=ctd,adcp=adcp)
+
 
     # The full array can be larger than memory, data is only read when accessed
     return xr.open_dataset(nc_file)
-    # ===========================
+
+# ==============================
+

@@ -82,6 +82,18 @@ def dataset_convert_timestamp(dataset,variableName,time_from='time_full',time_to
     
     return interp_datetime64(dataset[time_to].data,dataset[time_from].data,dataset[variableName].data,axis=0)
 
+def utm_epsg(zone, latitude):
+    # EPSG code of the WGS84 UTM zone, in the hemisphere of the given latitude
+    
+    return int(32600 + zone if latitude >= 0 else 32700 + zone)
+
+def utm_to_lat_lon(x, y, epsg, x0=0, y0=0):
+    # Inverse of lat_lon_to_utm. x and y are relative to the origin x0, y0
+
+    transformer = Transformer.from_crs(CRS.from_epsg(epsg), "EPSG:4326", always_xy=True)
+    longitude, latitude = transformer.transform(np.asarray(x)+x0, np.asarray(y)+y0)
+    return latitude, longitude
+
 def lat_lon_to_utm(
     latitude,
     longitude,
@@ -110,11 +122,7 @@ def lat_lon_to_utm(
         np.floor((mean_lon + 180) / 6) + 1
     )
 
-    epsg = (
-        32600 + zone
-        if mean_lat >= 0
-        else 32700 + zone
-    )
+    epsg = utm_epsg(zone, mean_lat)
 
     transformer = Transformer.from_crs(
         "EPSG:4326",

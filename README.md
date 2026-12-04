@@ -37,6 +37,7 @@ With `include_aris=True`, each `.aris` file must first be exported to `.mat` wit
 | `tools/aris_timeline.py` | Print statistics for each ARIS recording in a deployment |
 | `tools/aris_filter_staging.py` | Render ARIS frames with intensity and range histograms, for choosing filter parameters |
 | `tools/aris_sonargram.py` | Render final ARIS frames with the filtered peak spline |
+| `tools/aris_point_cloud.py` | Map the filtered beam peaks of ARIS frames as a point cloud in UTM coordinates |
 | `tools/make_video.py` | Compile rendered frames into an `.mp4` (requires ffmpeg) |
 | `tools/view_netcdf.ipynb` | Open a NetCDF file in a notebook |
 
@@ -44,8 +45,9 @@ With `include_aris=True`, each `.aris` file must first be exported to `.mat` wit
 python tools/aris_timeline.py <deployment_path>
 python tools/aris_filter_staging.py <nc_file> <output_dir> [options]
 python tools/aris_sonargram.py <nc_file> <output_dir> [options]
+python tools/aris_point_cloud.py <nc_file> <output_dir> [options]
 ```
 
-Add `--help` to the two render tools to list their options.
+Add `--help` to the two render tools or the point cloud tool to list their options.
 
-`tools/run_filter_staging.py` and `tools/run_sonargram.py` are templates with every option set to its default. Copy one to `run/` with a numbered name, such as `run/run_sonargram_01.py`, edit its values, then run it. `tools/make_video.py` is set up the same way.
+`tools/run_filter_staging.py`, `tools/run_sonargram.py`, and `tools/run_point_cloud.py` are templates with every option set to its default. Copy one to `run/` with a numbered name, such as `run/run_sonargram_01.py`, edit its values, then run it. `tools/make_video.py` is set up the same way.

@@ -8,8 +8,9 @@ from scipy.interpolate import interp1d
 
 from .adcp import process_deployment_adcp
 from .aris3000 import (
-    get_beam_direction_from_nortek_orientation_earth_coords,
+    get_beam_direction,
     process_deployment_aris,
+    write_aris_position,
 )
 from .beam_binning import beam_bin_deployment
 from .ctd import process_deployment_ctd
@@ -117,6 +118,10 @@ def dragon_load_adcp_data(dragon,adcp):
 
 def dragon_load_aris_data(dragon,aris):
 
+    # Positions in the ARIS file come from an earlier dragon dataset (or polly in older files), so don't carry them into a new one
+    # The sonar frames stay in the ARIS file only, they are too large to copy into the dragon dataset
+    aris = aris.drop_vars(['frame'] + [f'{name}_dragon' for name in ('x','y','z','latitude','longitude')] + ['latitude_polly','longitude_polly'],errors='ignore')
+
     aris_prefixed = aris.rename({
         name:f'aris_{name}' for name in list(aris.variables)
     })
@@ -133,7 +138,7 @@ def dragon_load_aris_data(dragon,aris):
     degrees = dragon.aris_beam_angle_units=='degrees'
     dragon['aris_beam_directions'] = (
         ('aris_time','aris_beam','direction'), np.array([
-            get_beam_direction_from_nortek_orientation_earth_coords(
+            get_beam_direction(
                 dragon.aris_beam_angle.data,
                 heading,
                 roll,
@@ -450,6 +455,9 @@ def calculate_adcp_beam_positions(dragon):
     return dragon
 
 def calculate_aris_beam_positions(dragon):
+    # Not called during processing because the result for a whole deployment can be hundreds of GB
+    # Select a few frames first, e.g. calculate_aris_beam_positions(dragon.isel(aris_time=slice(0,10)))
+
     dragon_location = dataset_convert_timestamp(dragon,'adcp_location',time_from = 'time', time_to = 'aris_time')[:,np.newaxis,np.newaxis,:]
     if 'distance' in dragon.coords:
         beam_distance = dragon.aris_distance.data[np.newaxis,:,np.newaxis,np.newaxis]
@@ -551,10 +559,6 @@ def initial_dragon_file_creation(adcp,ctd,aris=None,x0=0,y0=0,gps=None,existing_
         processing_state = processing_state + ' Location of adcp calculated based on bottom track velocities and interpolated to main time stamp. ' \
             'Beam locations calculated based on adcp location, beam angles, and beam distance.'
 
-        if aris is not None:
-            dragon = calculate_aris_beam_positions(dragon)
-            processing_state = processing_state + ' Aris beam locations calculated based on adcp location, and assuming aris is oriented the same as the adcp.'
-
         if full_cleaning:
             raise ValueError('full cleaning not yet implemented')
             processing_state = processing_state + 'basic beam cleaning performed (distance to wall and surface deleted) interactively for each cast and saved as a mask (except where beam_cleaning_skipped = True)'
@@ -641,7 +645,8 @@ def process_all(
         # I think this needs to be moved later because of memory usage, but maybe not.
         # but first, I might want to try storing with an aris_file coordinate so I don't have to extend all the datasets to a 4000 long bin coordinate
         if include_aris:
-            aris = process_deployment_aris(dep, aris_frequency=config.aris_frequency, overwrite=overwrite, ctd=ctd) # Pass CTD data
+            adcp = next((data for adcp_data in adcp_dictionary.values() for data in adcp_data.values()), None) # The deployment's processed ADCP data, for each frame's orientation
+            aris = process_deployment_aris(dep, aris_frequency=config.aris_frequency, overwrite=overwrite, ctd=ctd, adcp=adcp) # Pass CTD and ADCP data
         else:
             aris = None
 
@@ -663,6 +668,14 @@ def process_all(
                         
                 dragon = initial_dragon_file_creation(next(iter(adcp_data.values())),ctd=ctd,aris=aris,x0=config.x0,y0=config.y0,gps=gps,existing_beam_cleaning=existing_beam_cleaning,existing_bottom_tracking=existing_bottom_track, cast_notes = cast_notes, beam_bin= beam_bin)
                 file_save(dragon,save_file,overwrite)
+                if aris is not None:
+                    if 'adcp_location' in dragon:
+                        print('adding dragon position for each ARIS frame')
+                        aris.close() # Release the file so it can be appended to, it reopens if read again
+                        write_aris_position(aris.encoding['source'],dragon)
+                    else:
+                        print('no dragon position available (needs GPS and bottom track), not adding positions to ARIS file')
+
                 if basic_plots:
                     initial_dragon_plots(
                         dragon,dep_proc_path / 'initial_plots',
