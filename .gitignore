@@ -8,10 +8,7 @@ __pycache__/
 .venv/
 run/
 data/
-docs/
-# ~~~ [G1] Added: ignore cloud_compare/ and params/ ~~~
 cloud_compare/
 params/
-# ~~~ [G1] end ~~~
 
 dragon_processing.egg-info/

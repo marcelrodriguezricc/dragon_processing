@@ -254,7 +254,6 @@ def main():
     times = ds.time.values
     min_range = ds.min_range.values
     max_range = ds.max_range.values
-    frame_rate = ds.frame_rate.values
     beam_angle = ds.beam_angle.values
     depth = ds.depth.values if 'depth' in ds else None
     depth_filter = np.isfinite(args.spline_min_depth) or np.isfinite(args.spline_max_depth) # Whether the spline depth band is set
@@ -465,7 +464,7 @@ def main():
             bar.set_height(count) # Set height of each bar in range histogram
         fig.suptitle(
             f'frame {i} of {times.size - 1}    {str(times[i])[:23]}\n'
-            f'{min_range[i]:.1f}-{max_range[i]:.1f} m, {n_bins} bins, {frame_rate[i]:.1f} FPS',
+            f'{min_range[i]:.1f}-{max_range[i]:.1f} m, {n_bins} bins',
             fontsize=10,
         ) # Set title of whole figure
         fig.savefig(args.output_dir / f'frame_{i:0{digits}d}.png', dpi=120) # Save frame

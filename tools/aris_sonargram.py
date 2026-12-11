@@ -258,7 +258,6 @@ def main():
     times = ds.time.values
     min_range = ds.min_range.values
     max_range = ds.max_range.values
-    frame_rate = ds.frame_rate.values
     beam_angle = ds.beam_angle.values
     depth = ds.depth.values if 'depth' in ds else None
     depth_filter = np.isfinite(args.spline_min_depth) or np.isfinite(args.spline_max_depth) # Whether the spline depth band is set
@@ -380,7 +379,7 @@ def main():
 
         ax.set_title(
             f'frame {i} of {times.size - 1}    {str(times[i])[:23]}\n'
-            f'{min_range[i]:.1f}-{max_range[i]:.1f} m, {n_bins} bins, {frame_rate[i]:.1f} FPS',
+            f'{min_range[i]:.1f}-{max_range[i]:.1f} m, {n_bins} bins',
             fontsize=10,
         ) # Set title of figure
         fig.savefig(args.output_dir / f'frame_{i:0{digits}d}.png', dpi=150) # Save frame

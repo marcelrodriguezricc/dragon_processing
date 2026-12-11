@@ -1,3 +1,5 @@
+import struct
+
 import h5py
 import netCDF4
 import numpy as np
@@ -27,6 +29,31 @@ def get_beam_direction(beam_angles, heading, roll, pitch, degrees, orientation):
     beam_directions_earth = np.array([rotation_to_earth.apply(beamDir) for beamDir in beam_directions_instrument])
     return beam_directions_earth
 
+FRAME_TIME_SOURCE = 'sonarTimeStamp from each frame header of the .aris file' # Recorded on the time variable, so files with times reconstructed from the frame rate can be found and updated
+
+def read_aris_frame_times(aris_file, n_frames, frame_samples):
+    # Reads the time of every frame from the headers of a raw .aris file, the sonar's own timestamp, so uneven frame rates and missed frames are kept
+    # Each frame is a 1024 byte header followed by its samples, after a 1024 byte file header. The frame index is at byte 0 and the sonar timestamp (microseconds since 1970, UTC) at byte 20 of each frame header
+
+    frame_bytes = 1024 + frame_samples # Size of each frame in the file
+    with open(aris_file, 'rb') as f: # Read only the frame headers, never the samples
+        size = f.seek(0, 2) # Size of the file in bytes
+        if (size - 1024) % frame_bytes or (size - 1024) // frame_bytes != n_frames: # The frames must fill the file exactly, and match the .mat export
+            raise ValueError(f'{aris_file.name}: {size - 1024} bytes of frames does not hold {n_frames} frames of {frame_bytes} bytes, as the .mat header says')
+        index = np.empty(n_frames, dtype='i8') # Frame index of each frame
+        microseconds = np.empty(n_frames, dtype='i8') # Sonar timestamp of each frame
+        for i in range(n_frames): # For each frame...
+            f.seek(1024 + i * frame_bytes) # Jump to its header
+            header = f.read(28) # Frame index and timestamps
+            index[i] = struct.unpack_from('<I', header, 0)[0]
+            microseconds[i] = struct.unpack_from('<Q', header, 20)[0]
+    if not np.array_equal(index, np.arange(n_frames)): # Frames must be in order, so they line up with the frames in the .mat export
+        raise ValueError(f'{aris_file.name}: frame indices are not 0 to {n_frames - 1} in order')
+    times = microseconds.astype('datetime64[us]').astype('datetime64[ns]') # Convert to nanosecond datetimes
+    if np.any(np.diff(times) <= np.timedelta64(0, 'ns')): # Times must increase for interpolation onto frames
+        raise ValueError(f'{aris_file.name}: frame timestamps do not increase')
+    return times
+
 def convert_aris3000(mat_file_in, frequency = 3):
 
     attributes = {
@@ -49,20 +76,19 @@ def convert_aris3000(mat_file_in, frequency = 3):
         header = f['header']
         n_beams = int(np.squeeze(header['numbeams']))
         n_bins = int(np.squeeze(header['sampleperchannel']))
-        t0 = convert_matlab_datenum(np.squeeze(header['datenum']))
-        dt = ((np.arange(np.squeeze(header['numframes']))/np.squeeze(header['framerate']))*1e9).astype('timedelta64[ns]')
-        ds.coords['time'] =  t0 + dt
+        n_frames = int(np.squeeze(header['numframes']))
+        ds.coords['time'] = read_aris_frame_times(mat_file_in.with_suffix('.aris'), n_frames, n_beams * n_bins) # Time of each frame from the raw file, the frame rate is not always steady
         ds.coords['beam'] = np.arange(int(n_beams))+1
         ds.coords['bin'] = np.arange(int(n_bins))+1
 
-        ds['min_range'] = ('time',np.full(dt.shape,np.squeeze(header['minrange'])))
+        ds['min_range'] = ('time',np.full(n_frames,np.squeeze(header['minrange'])))
         ds.min_range.attrs['units'] = 'm'
-        ds['max_range'] = ('time',np.full(dt.shape,np.squeeze(header['maxrange'])))
+        ds['max_range'] = ('time',np.full(n_frames,np.squeeze(header['maxrange'])))
         ds.max_range.attrs['units'] = 'm'
-        ds['number_of_bins'] = ('time',np.full(dt.shape,n_bins))
+        ds['number_of_bins'] = ('time',np.full(n_frames,n_bins))
 
         # Frame rate differs between recordings, so it is stored per frame rather than as a global attribute
-        ds['frame_rate'] = ('time',np.full(dt.shape,np.squeeze(header['framerate'])))
+        ds['frame_rate'] = ('time',np.full(n_frames,np.squeeze(header['framerate'])))
         ds.frame_rate.attrs['units'] = 'Hz'
 
         # It's not necessary for the data to be float64 because all values are 0 - 255. All soundings from the .mat files will be converted to uint8 here, with a check to warn if this assumption is incorrect.
@@ -72,7 +98,7 @@ def convert_aris3000(mat_file_in, frequency = 3):
         data = np.squeeze(frame.astype('u1')[()]) # h5py converts to uint8 while reading, so the float64 copy is never held in memory
 
         known_dims = {
-            'time' : dt.size,
+            'time' : n_frames,
             'beam' : n_beams,
             'bin' : n_bins
         }
@@ -109,9 +135,8 @@ def write_aris_depth(nc,ctd):
     # Frames outside the CTD record get NaN instead of an extrapolated depth
 
     times = np.asarray(nc['time'][:]).astype('datetime64[ns]') # Read frame times, stored as nanoseconds since epoch
-    # ~~~ [A5] Formatting only: spaces around arguments ~~~
     depth = interp_datetime64(times, ctd.time.values, ctd.depth.values,left = np.nan, right = np.nan, fill_value = 'constant') # Interpolate depth at each frame time
-    # ~~~ [A5] end ~~~
+
     if 'depth' not in nc.variables: # Create the variable if this file doesn't have one yet
         var = nc.createVariable('depth','f8',('time',),fill_value=np.nan) # Set per-frame depth variable
         var.units = 'meters' # Set units
@@ -159,6 +184,28 @@ def write_aris_orientation(nc, adcp, max_gap = 1.0):
     n_missing = int(np.isnan(angle).sum()) # Count frames without an orientation
     if n_missing: # Throw warning if any frames have no orientation
         print(f'Warning: {n_missing} of {angle.size} frames are outside the ADCP record or in a gap and have no orientation')
+
+def write_aris_gyro(nc, adcp, max_gap = 1.0):
+    # Interpolates the ADCP's gyroscope rates onto the time of each frame and writes them to an open NetCDF file as 'gyro_x', 'gyro_y', and 'gyro_z'. Frames outside the ADCP record, or in a gap of more than max_gap seconds, get NaN
+
+    if 'gyro_xyz' not in adcp: # Older processed ADCP files may not have the gyroscope
+        print('Warning: no gyro_xyz in the ADCP data, not adding gyroscope rates to ARIS file')
+        return
+    times = np.asarray(nc['time'][:]).astype('datetime64[ns]') # Read frame times, stored as nanoseconds since epoch
+    sample_times = adcp.gyro_xyz[adcp.gyro_xyz.dims[0]].values # ADCP gyroscope time stamps
+    units = adcp.gyro_xyz.attrs.get('units', 'deg/sec') # Units of the gyroscope rates
+
+    for k, axis in enumerate('xyz'): # For each instrument axis...
+        rate = interp_value_onto_frames(times, sample_times, adcp.gyro_xyz.values[:, k].astype('f8'), max_gap) # Interpolate onto frame times, rates don't wrap so linear
+        name = f'gyro_{axis}'
+        if name not in nc.variables: # Create the variable if this file doesn't have one yet
+            var = nc.createVariable(name, 'f8', ('time',), fill_value=np.nan) # Set per-frame variable
+            var.units = units # Set units
+            var.notes = f'ADCP gyroscope rotation rate about the instrument {axis} axis, interpolated onto the time of each frame, NaN outside the ADCP record or across gaps over {max_gap} s. These are the axes of the ADCP, not the ARIS; the mounting rotation between them is not applied' # Add metadata
+        nc[name][:] = rate # Write interpolated rate to frame
+    n_missing = int(np.isnan(rate).sum()) # Count frames without a rate
+    if n_missing: # Throw warning if any frames have no rate
+        print(f'Warning: {n_missing} of {rate.size} frames are outside the ADCP record or in a gap and have no gyroscope rate')
 
 def write_aris_position(nc_file, dragon, max_gap = 2.0):
     # Interpolates the dragon's position at depth onto the time of each frame and appends it to an existing NetCDF file, in UTM and in latitude and longitude
@@ -231,6 +278,7 @@ def write_aris_netcdf(mat_paths, nc_file, frequency, batch = 256, ctd = None, ad
         time = nc.createVariable('time','i8',('time',))
         time.units = 'nanoseconds since 1970-01-01'
         time.calendar = 'proleptic_gregorian'
+        time.source = FRAME_TIME_SOURCE # Times are read from the frame headers, not reconstructed from the frame rate
 
         # Create frame variable with built-in zlib compression
         frame = nc.createVariable(
@@ -286,10 +334,26 @@ def write_aris_netcdf(mat_paths, nc_file, frequency, batch = 256, ctd = None, ad
         if adcp is not None: # If ADCP data was given...
             print('adding ADCP heading, pitch, and roll for each frame')
             write_aris_orientation(nc,adcp) # Write orientation for each frame
+            print('adding ADCP gyroscope rates for each frame')
+            write_aris_gyro(nc,adcp) # Write gyroscope rates for each frame
 
         nc.setncatts(attributes) # Write global attributes
 
     partial_file.replace(nc_file) # Rewrite file name to show that it's been completely and properly compiled
+
+def update_aris_frame_times(nc, mat_paths):
+    # Replaces the frame times of an existing ARIS NetCDF file, which were reconstructed from the frame rate, with the time of each frame from the raw .aris files
+    # Recordings are put in the same order as when the file was written, by the start time in each .mat header
+
+    headers = sorted([read_aris_header(path) for path in mat_paths], key=lambda h: h['start']) # Same order as write_aris_netcdf
+    times = np.concatenate([read_aris_frame_times(h['path'].with_suffix('.aris'), h['n_frames'], h['n_beams'] * h['n_bins']) for h in headers]) # Time of every frame, recording by recording
+    if times.size != nc.dimensions['time'].size: # The recordings must be the ones the file was written from
+        raise ValueError(f'the .aris files hold {times.size} frames but the NetCDF file has {nc.dimensions["time"].size}')
+    old = np.asarray(nc['time'][:]).astype('datetime64[ns]') # Reconstructed times, to report how far they were off
+    shift = np.abs((times - old) / np.timedelta64(1, 's')) # Correction of each frame (s)
+    nc['time'][:] = (times - np.datetime64('1970-01-01')).astype('timedelta64[ns]').astype('i8') # Write as nanoseconds since epoch
+    nc['time'].source = FRAME_TIME_SOURCE # Mark the file as updated
+    print(f'updated frame times, corrections up to {shift.max():.2f} s ({(shift > 0.1).sum()} of {shift.size} frames moved more than 0.1 s)')
 
 # ==============================
 
@@ -319,17 +383,30 @@ def process_deployment_aris(deployment_path, aris_frequency,overwrite = False, c
     if not overwrite and nc_file.is_file():
         print(f'Skipping matlab conversion to {nc_file.name}, already converted')
 
-        if ctd is not None: # If CTD data was given...
-            with netCDF4.Dataset(nc_file,'a') as nc: # Open the existing file to append, without rewriting the frames
-                if 'depth' not in nc.variables: # If depth isn't already included...
+        with netCDF4.Dataset(nc_file,'a') as nc: # Open the existing file to append, without rewriting the frames
+            times_updated = getattr(nc['time'], 'source', None) != FRAME_TIME_SOURCE # Files written before frame times were read have times reconstructed from the frame rate
+            if times_updated: # If so...
+                print(f'replacing the frame times of {nc_file.name} with the times in the .aris frame headers')
+                update_aris_frame_times(nc, mat_paths) # Read the time of each frame
+
+            if ctd is not None: # If CTD data was given...
+                if 'depth' not in nc.variables or times_updated: # If depth isn't already included, or was interpolated at the old times...
                     print(f'adding CTD depth for each frame to {nc_file.name}')
                     write_aris_depth(nc,ctd) # Write depth for each frame
 
-        if adcp is not None: # If ADCP data was given...
-            with netCDF4.Dataset(nc_file,'a') as nc: # Open the existing file to append, without rewriting the frames
-                if 'heading' not in nc.variables: # If orientation isn't already included...
+            if adcp is not None: # If ADCP data was given...
+                if 'heading' not in nc.variables or times_updated: # If orientation isn't already included, or was interpolated at the old times...
                     print(f'adding ADCP heading, pitch, and roll for each frame to {nc_file.name}')
                     write_aris_orientation(nc,adcp) # Write orientation for each frame
+                if 'gyro_x' not in nc.variables or times_updated: # If gyroscope rates aren't already included, or were interpolated at the old times...
+                    print(f'adding ADCP gyroscope rates for each frame to {nc_file.name}')
+                    write_aris_gyro(nc,adcp) # Write gyroscope rates for each frame
+
+            stale = [name for name in ('x_dragon','y_dragon','z_dragon','latitude_dragon','longitude_dragon') if name in nc.variables]
+            if times_updated and stale: # Positions were interpolated at the old times, and need the dragon dataset to redo
+                for name in stale:
+                    nc[name][:] = np.nan # Clear them rather than leave positions at the wrong times
+                print(f'Warning: cleared the dragon positions in {nc_file.name}, they were at the old frame times. Delete or overwrite the dragon NetCDF file and rerun to recompute them')
 
     else:
 

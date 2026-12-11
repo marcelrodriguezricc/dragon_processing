@@ -8,9 +8,16 @@ The strongest echo along each beam that survives both filters is that beam's pea
 
 Each remaining peak is placed at the dragon's position plus its range along its beam, with the beam rotated by the dragon's heading, pitch, and roll. Frames without a position or orientation are skipped. The ARIS is assumed to be at the position of the ADCP and oriented the same as the ADCP, no mounting offset or rotation is applied. Each peak is placed at the center of its beam's vertical width.
 
+The rotation rate (deg/s) of the dragon's heading, pitch, and roll is found for each frame from the change in each angle between
+neighboring frames, and given to every point from that frame. Angles are unwrapped first so a heading through north or a roll
+through 180 degrees doesn't look like a spin. Rates are NaN for frames without an orientation and across gaps over 1 s.
+If the file has the ADCP's gyroscope rates (gyro_x, gyro_y, gyro_z, deg/s about the ADCP's own axes), they are exported for each
+point as well. These are measured directly rather than found from the change in angle, so they catch faster motion. Files
+converted before the gyroscope was added get it the next time process_all runs on the deployment.
+
 Outputs:
-    point_cloud.ply: the points relative to a local origin, which is given in the file's header, for viewing in e.g. CloudCompare
-    point_cloud.csv: UTM and latitude/longitude position, time, frame, beam, range, and intensity of every point
+    point_cloud.ply: the points relative to a local origin, which is given in the file's header, with intensity, rotation rates, and gyroscope rates, for viewing in e.g. CloudCompare
+    point_cloud.csv: UTM and latitude/longitude position, time, frame, beam, range, intensity, rotation rates, and gyroscope rates of every point
 
 Arguments:
     <nc_file>: input NetCDF file with dragon aris3000 data, including dragon position and orientation
@@ -131,13 +138,33 @@ def structure_passes(concentration, coherence, max_coherence, max_concentration)
     return True # If all tests are passed
 
 
-def write_ply(ply_file, xyz, intensity, origin):
+def rotation_rate(times, angle, max_gap):
+    # Get the rate of change (deg/s) of an angle at each frame, from the frames on either side, NaN without an angle or across gaps longer than max_gap seconds
+
+    seconds = (times - times[0]) / np.timedelta64(1, 's') # Time of each frame in seconds
+    rate = np.full(angle.size, np.nan) # Initialize rates
+    split = (np.diff(seconds) > max_gap) | ~np.isfinite(angle[1:]) | ~np.isfinite(angle[:-1]) # Break wherever frames are too far apart or an angle is missing
+    for segment in np.split(np.arange(angle.size), np.flatnonzero(split) + 1): # For each run of frames with angles and no gap...
+        if segment.size < 2 or not np.isfinite(angle[segment[0]]): # A rate needs two frames with angles
+            continue
+        unwrapped = np.unwrap(angle[segment], period=360) # Remove jumps of 360 degrees, so 359 to 1 is a change of 2 degrees
+        rate[segment] = np.gradient(unwrapped, seconds[segment]) # Central difference inside the segment, one-sided at its ends
+    return rate
+
+
+def write_ply(ply_file, xyz, intensity, rates, origin, gyro=None):
     # Write points to a binary .ply file, relative to the origin because most viewers only keep enough digits for small coordinates
 
-    points = np.empty(len(xyz), dtype=[('x', '<f4'), ('y', '<f4'), ('z', '<f4'), ('intensity', 'u1')]) # Initialize table of points
+    rate_names = ('heading_rate', 'pitch_rate', 'roll_rate') # Rotation rates (deg/s)
+    if gyro is not None: # If the gyroscope rates are in the file...
+        rate_names += ('gyro_x', 'gyro_y', 'gyro_z') # Gyroscope rates (deg/s)
+        rates = np.column_stack([rates, gyro])
+    points = np.empty(len(xyz), dtype=[('x', '<f4'), ('y', '<f4'), ('z', '<f4'), ('intensity', 'u1')] + [(name, '<f4') for name in rate_names]) # Initialize table of points
     for k, name in enumerate('xyz'): # For each coordinate...
         points[name] = xyz[:, k] - origin[k] # Shift to the local origin
     points['intensity'] = intensity
+    for k, name in enumerate(rate_names): # For each rotation rate...
+        points[name] = rates[:, k]
     header = [
         'ply',
         'format binary_little_endian 1.0',
@@ -147,6 +174,7 @@ def write_ply(ply_file, xyz, intensity, origin):
         'property float y',
         'property float z',
         'property uchar intensity',
+        *[f'property float {name}' for name in rate_names],
         'end_header',
     ]
     with open(ply_file, 'wb') as f: # Header is text, points are binary
@@ -231,6 +259,11 @@ def main():
     heading, pitch, roll = ds['heading'].values, ds['pitch'].values, ds['roll'].values # Orientation of the dragon at each frame (ds.roll is an xarray method, not the variable)
     has_position = np.isfinite(location).all(axis=1) # Frames with a complete position
     has_orientation = np.isfinite(heading) & np.isfinite(pitch) & np.isfinite(roll) # Frames with a complete orientation
+    rates = np.column_stack([rotation_rate(times, angle, max_gap=1.0) for angle in (heading, pitch, roll)]) # Heading, pitch, and roll rate (deg/s) of each frame
+    has_gyro = all(f'gyro_{axis}' in ds for axis in 'xyz') # Whether the gyroscope rates are in the file
+    gyro = np.column_stack([ds[f'gyro_{axis}'].values for axis in 'xyz']) if has_gyro else None # Gyroscope rate (deg/s) about each ADCP axis at each frame
+    if not has_gyro: # Exports will have no gyroscope columns
+        print(f'{args.nc_file.name} has no gyroscope rates, run process_all on the deployment to add them, exporting without them')
     depth = ds.depth.values if 'depth' in ds else None
     depth_filter = np.isfinite(args.min_depth) or np.isfinite(args.max_depth) # Whether the depth band is set
     if depth_filter and depth is None: # The band needs each frame's depth
@@ -289,7 +322,7 @@ def main():
         print(f'Dynamic threshold: {has_median.sum()} of {len(frames)} frames shifted, {n_carried} kept the previous threshold, {n_held} held the last passing threshold, {n_reset} reset, thresholds {thresholds.min()}-{thresholds.max()}')
 
     # Find the peaks of each frame and place them in UTM coordinates
-    cloud = {name: [] for name in ('xyz', 'frame', 'beam', 'range', 'intensity')} # Storage for the points of each mapped frame
+    cloud = {name: [] for name in ('xyz', 'frame', 'beam', 'range', 'intensity', 'rates', 'gyro')} # Storage for the points of each mapped frame
     skipped = Counter() # Number of frames skipped for each reason
     for k, i in enumerate(frames): # For each frame...
         if (i - start) % 100 == 0:
@@ -336,6 +369,9 @@ def main():
         cloud['beam'].append(ds.beam.values[peak_beams[keep]])
         cloud['range'].append(peak_r[keep])
         cloud['intensity'].append(image[peak_bins[keep], peak_beams[keep]])
+        cloud['rates'].append(np.repeat(rates[i][np.newaxis], keep.sum(), axis=0)) # Rotation rates of the frame, for each of its points
+        if has_gyro: # If the gyroscope rates are in the file...
+            cloud['gyro'].append(np.repeat(gyro[i][np.newaxis], keep.sum(), axis=0)) # Gyroscope rates of the frame, for each of its points
 
     # Report frames
     n_mapped = len(cloud['xyz'])
@@ -344,18 +380,18 @@ def main():
         print(f'    skipped {count} ({reason})')
     if n_mapped == 0: # If nothing was mapped, there is nothing to save
         parser.exit(1, 'No frames were mapped, no point cloud saved\n')
-    cloud = {name: np.concatenate(values) for name, values in cloud.items()} # Combine the points of all frames
+    cloud = {name: np.concatenate(values) if values else None for name, values in cloud.items()} # Combine the points of all frames
     xyz = cloud['xyz']
 
     # Save point cloud for viewing
     origin = np.array([*np.floor(xyz[:, :2].mean(axis=0)), 0.0]) # Local origin, z is already small
-    write_ply(args.output_dir / 'point_cloud.ply', xyz, cloud['intensity'], origin)
+    write_ply(args.output_dir / 'point_cloud.ply', xyz, cloud['intensity'], cloud['rates'], origin, gyro=cloud['gyro'])
 
     # Save point cloud as CSV
     projection = ds.x_dragon.attrs # UTM zone and origin recorded with the dragon's position
     x0, y0, epsg = float(projection['x0']), float(projection['y0']), int(projection['epsg'])
     latitude, longitude = utm_to_lat_lon(xyz[:, 0], xyz[:, 1], epsg, x0=x0, y0=y0) # Convert to latitude and longitude
-    pd.DataFrame({
+    columns = {
         'x_utm': (xyz[:, 0] + x0).round(3), # UTM x coordinate (m), with x0 added back so it is the full coordinate
         'y_utm': (xyz[:, 1] + y0).round(3), # UTM y coordinate (m), with y0 added back
         'z': xyz[:, 2].round(3), # z coordinate (m, positive up, so negative below the surface)
@@ -366,7 +402,14 @@ def main():
         'beam': cloud['beam'], # Number of the beam each point is from
         'range': cloud['range'].round(3), # Distance from the sonar (m)
         'intensity': cloud['intensity'], # Echo intensity (0 - 255)
-    }).to_csv(args.output_dir / 'point_cloud.csv', index=False)
+        'heading_rate': cloud['rates'][:, 0].round(3), # Rate of change of heading (deg/s), positive clockwise seen from above
+        'pitch_rate': cloud['rates'][:, 1].round(3), # Rate of change of pitch (deg/s)
+        'roll_rate': cloud['rates'][:, 2].round(3), # Rate of change of roll (deg/s)
+    }
+    if has_gyro: # If the gyroscope rates are in the file...
+        for k, axis in enumerate('xyz'): # For each ADCP axis...
+            columns[f'gyro_{axis}'] = cloud['gyro'][:, k].round(3) # Gyroscope rate about the ADCP's axis (deg/s)
+    pd.DataFrame(columns).to_csv(args.output_dir / 'point_cloud.csv', index=False)
     print(f'UTM coordinates are in EPSG:{epsg} (zone {int(projection["utm_zone"])})')
     print(f'Saved {len(xyz)} points to {args.output_dir}')
 
