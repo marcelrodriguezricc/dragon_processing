@@ -2,6 +2,10 @@
 
 ## Summary
 
+- **Point cloud** — Sonar returns from the glacier terminus are picked out of each ARIS frame (strongest echo on each beam, after intensity and range filtering and outlier removal), and noise-like frames are thrown out. Each remaining return is placed in UTM coordinates using the platform's position, depth, and orientation from the ADCP on the Dragon (`aris_point_cloud.py`)
+- **Clock offset correction** — A clock offset between the ARIS and ADCP places points with the wrong orientation, which shows up as smearing and doubling wherever the platform rotates quickly. Consecutive ARIS frames are lined up to measure how much the platform rotated between them, and the offset is the time shift that best matches that rotation to the ADCP's gyroscope. The point cloud is then rebuilt with the offset applied (`aris_clock_offset.py`)
+- **Results** — Across the up and down halves of the first three casts, the estimated offset stayed within 0.07 s, averaging about 0.66 s. With the offset applied, the ARIS and gyroscope rotation rates agree well, and smearing and doubling in the point cloud are visibly reduced. The corrected clouds show detailed features at the scales we're interested in scentifically
+
 ## 1. ARIS to Point Cloud Conversion (`aris_point_cloud.py`)
 
 ### Background
@@ -28,6 +32,20 @@
 - **Identify returns from the terminus**
     - **Find peaks** 
         - **Intensity Filter** — High pass filter on all bins which contain intensities lower than threshold (`--threshold`)
+            - Dynamic filter option which controls intensity cutoff as a function of range from the sonar
+                - Echoes from farther away are weaker, so each frame's threshold is lowered the farther its median peak range is from the sonar:
+
+                  $$
+                  T_i = T_0 - a \,\big(\tilde{r}_i - r_{\min,i}\big)
+                  $$
+
+                  - $T_i$: intensity threshold of frame $i$, rounded and kept between 0 and 254
+                  - $T_0$: base threshold, which applies at the sonar's minimum range (`--threshold`)
+                  - $a$: intensity the threshold is lowered for each meter of range (`--dynamic-threshold-coef`, 0 turns it off)
+                  - $\tilde{r}_i$: median peak range of frame $i$ (m), found using the previous frame's threshold
+                  - $r_{\min,i}$: the sonar's minimum range for frame $i$ (m)
+                - If a frame has no peaks, or too few for the structure test, it keeps the previous frame's threshold
+                - If a frame fails the coherence or concentration test (noise-like), it keeps the threshold of the last frame that passed, for up to a user-defined number of frames (`--dynamic-threshold-hold`); after that it resets to $T_0$
         - **Range Filter** — Band pass filter on bins some given distance from sonar (`--min-range`, `--max-range`)
         - **Peak Detection** — For each beam that has at least one range that has survived filtering, find the range bin with maximum intensity
     - **Median absolute deviation (MAD) outlier removal**
@@ -289,9 +307,51 @@
             - `footprint_horizontal` — half the beam's horizontal width at the point's range (m)
             - `position_error` — combined error (m) from the motion misfit and beam footprints, a lower bound since errors shared across the cloud (compass, GPS, lever arm) are not included
 
-## Output
+## Results
 
+- **Correction**
+    - For the first three casts, splitting by the upward and downward half of the full cast trajectory, the estimated clock offset fell were in a range of 0.07 seconds from one another, with an average offset of 0.659 seconds
+    - The estimated rotation rates for the ARIS sonar derived from the registration process agree well with the ADCP's AHRS reported rate after the offset has been applied to the AHRS data and platform orientation and position re-interpolated onto the ARIS timegrid
+        - At the moments of most rotational velocity, the ARIS-based platform rotation rate underestimates the reported rotation
+        - Mismatches alignment when high frequency rotation occurs
 
+    <p align="center">
+      <img src="clock-offset-03_up.png" alt="Clock offset search for the upward pass of Cast 3" width="900">
+      <br>
+      <em>Figure 2: Clock offset search for the upward pass of Cast 3, a relatively stable cast with low total rotational velocity throughout)</em>
+    </p>
+
+    - Comparing the clock-offset corrected point cloud to the original, we can see an improvement in low-pass filtering type artifacts such as smearing and doubling
+
+    <p align="center">
+      <img src="clock-offset-before-after.png" alt="Point cloud before (left) and after (right) clock offset correction, colored by roughness with up along the -Y axis (out of the ice)" width="900">
+      <br>
+      <em>Figure 3: Point cloud before and after clock offset correction (caption to fill in)</em>
+    </p>
+
+- **Features**
+    
+    - Three sections grouped by morphology at depth, across three casts split by the up-and-down halves of the platform trajectory
+    - Each point is symbolized by a roughness gradient with a .75 meter search radius, with the -Y axis (out of the ice) as up
+    - Casts do not share the same X-Y coordinates, so from one cast to another is a slightly different section of the glacier face
+
+    <p align="center">
+      <img src="rough-section.png" alt="Rough section of the terminus" width="900">
+      <br>
+      <em>Figure 4: Rough section (~15 to ~60 ft depth)</em>
+    </p>
+
+    <p align="center">
+      <img src="flat-section.png" alt="Flat section of the terminus" width="900">
+      <br>
+      <em>Figure 5: Flat section (~50 to ~90 ft depth)</em>
+    </p>
+
+    <p align="center">
+      <img src="bottom-section.png" alt="Bottom section of the terminus" width="900">
+      <br>
+      <em>Figure 6: Bottom section (~85 to ~125 depth)</em>
+    </p>
 
 ## References
 
